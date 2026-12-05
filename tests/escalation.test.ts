@@ -162,7 +162,7 @@ test("oracle: the destinations are configuration", async () => {
 });
 
 test("oracle: the default destinations are the redesign's one-@ addresses", () => {
-  assert.deepEqual(EXPERTS, { trusted: "genie-expert@genie-trusted.bitstream", public: "genie-expert@genie-public.bitstream" });
+  assert.deepEqual(EXPERTS, { trusted: "svc:genie-expert@genie-trusted.bitstream", public: "svc:genie-expert@genie-public.bitstream" });
   for (const a of Object.values(EXPERTS)) assert.equal(a.split("@").length, 2, a);
 });
 

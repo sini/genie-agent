@@ -671,7 +671,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
       // Three queued checks share one timeoutMs budget from t=0; 20s tolerates CI I/O contention.
       const guardClient = new XmsgGuardClient(callerXmsg, {
-        target: "genie-guard",
+        target: "svc:genie-guard",
         maxConcurrency: 1,
         timeoutMs: 20_000,
       });
@@ -919,8 +919,8 @@ const [xmsgDir] = process.argv.slice(1);
           tier1: { searxngUrl: "http://127.0.0.1:1", cluster: [] },
           s3: null,
           experts: {
-            public: "genie-expert",
-            trusted: "genie-expert",
+            public: "svc:genie-expert",
+            trusted: "svc:genie-expert",
           },
           broker: {
             guardOut: { base: ninferUrl, model: "m" },

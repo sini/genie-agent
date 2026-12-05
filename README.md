@@ -277,6 +277,26 @@ secret/unlisted; public creation requires an explicit flag. See
 [broker operations](docs/broker.md) for proposal shapes, account ownership checks,
 limits, guard behavior and local fake-API tests.
 
+### Strict xmsg routes for experts and guard-in
+
+Set an expert route or guard target to `svc:service@node` to deliver only
+to that exact service. This syntax is a Genie configuration prefix. Genie
+strips it before calling xmsg's `send_service` action. A bare strict target
+such as `svc:genie-guard` requires a complete live service listing with
+exactly one match. Use a qualified address if discovery is incomplete.
+
+The built-in direct expert routes use strict delivery. Unprefixed settings
+keep their existing routing, including instance labels and leaf mailboxes.
+For example, keep `guardRef = "genie-guard@genie-guard.genie"` unprefixed
+when guard-in is hosted in a leaf mailbox.
+
+Before opting in or deploying a configuration that uses the strict built-in
+defaults, upgrade the sender's daemon and every forwarding and destination
+daemon on the route to a build containing xmsg's strict service delivery
+([#404](https://github.com/sini/xmsg/pull/404)). Leaf mailboxes cannot carry
+strict sends yet. A strict refusal returns to the caller without retrying
+through ordinary target resolution.
+
 ### Optional Guard Switches (`guard.enable` and `broker.guardOut.enable`)
 
 For private or internal deployments where a guard model is unavailable or deemed unnecessary overhead, inbound and outbound model screening can be disabled independently (both default to `true`):

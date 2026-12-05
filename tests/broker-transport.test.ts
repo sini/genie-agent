@@ -184,3 +184,88 @@ for (const mode of ["direct", "notice", "reply-fails"]) test(`unhandled inbound 
     assert.equal(replies[0].key, "unhandled:direct-message");
   } finally { io.close(); }
 });
+
+test("service routes require exact delivery while ordinary session and leaf routes keep send", { timeout: 15_000 }, async () => {
+  const directory = mkdtempSync(`${tmpdir()}/genie-strict-wire-`);
+  const frames: any[] = [];
+  const service = { address: "guard@node", kind: "service", status: "live", node: "node" };
+  const inventory = {
+    status: "ok",
+    nodes: [{ node: "node", status: "ok" }],
+    recipients: [{ ...service, kind: "instance" }, service],
+    truncated: false,
+  };
+  let list = inventory;
+  let refused = false;
+  let listBarrier: ((release: () => void) => void) | undefined;
+  const server = createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString();
+      const end = buffer.indexOf("\n");
+      if (end < 0) return;
+      const frame = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      frames.push(frame);
+      const result = frame.action === "list" ? list
+        : frame.action === "send_service" && refused
+          ? { status: "error", error: "bad_request", detail: "unsupported action" }
+          : { status: "ok", message_id: "message", address: frame.to, outcome: "queued" };
+      const release = () => socket.end(JSON.stringify(result) + "\n");
+      if (frame.action === "list" && listBarrier) listBarrier(release);
+      else release();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(`${directory}/agent.sock`, resolve));
+  const client = new SocketXmsg(directory, "genie");
+  const io = new XmsgIo({ guardEnable: false }, client);
+  try {
+    assert.equal(await io.xmsg.send(" svc:expert@node ", "draft", "thread#1"), "message");
+    assert.deepEqual(frames.at(-1), { action: "send_service", to: "expert@node", text: "draft", idempotency_key: "thread#1" });
+
+    assert.equal(await io.xmsg.send("legacy-label@node", "draft", "thread#2"), "message");
+    assert.deepEqual(frames.at(-1), { action: "send", to: "legacy-label@node", text: "draft", idempotency_key: "thread#2" });
+
+    assert.equal(await client.sendService("guard", "screen", "guard#1"), "message");
+    assert.deepEqual(frames.slice(-2), [
+      { action: "list", kind: "service", status: "live", name: "guard" },
+      { action: "send_service", to: "guard@node", text: "screen", idempotency_key: "guard#1" },
+    ]);
+
+    for (const [reply, code] of [
+      [{ ...inventory, recipients: [{ ...service, kind: "instance" }] }, "not_found"],
+      [{ ...inventory, nodes: [], recipients: [service] }, "unavailable"],
+      [{ ...inventory, nodes: [{ node: "other", status: "ok" }], recipients: [service] }, "not_found"],
+      [{ ...inventory, nodes: [...inventory.nodes, { node: "other", status: "ok" }],
+         recipients: [service, { ...service, address: "guard@other", node: "other" }] }, "ambiguous"],
+      [{ ...inventory, truncated: true }, "unavailable"],
+      [{ ...inventory, nodes: [{ node: "node", status: "timeout" }] }, "unavailable"],
+    ] as const) {
+      list = reply;
+      const start = frames.length;
+      await assert.rejects(client.sendService("guard", "screen", "rejected"), { code });
+      assert.deepEqual(frames.slice(start).map((frame) => frame.action), ["list"]);
+    }
+
+    list = inventory;
+    const lateLookup = new Promise<() => void>((resolve) => { listBarrier = resolve; });
+    const start = frames.length;
+    const deadline = Date.now() + 1_000;
+    const sending = client.sendService("guard", "late lookup", "late", deadline);
+    const release = await lateLookup;
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline + 1 - Date.now())));
+    release();
+    await assert.rejects(sending, /strict service send deadline expired/);
+    assert.deepEqual(frames.slice(start).map((frame) => frame.action), ["list"]);
+
+    refused = true;
+    const guard = new XmsgGuardClient(client, { target: "svc:guard@node" });
+    const refusal = await guard.check({ source: "web", history: [], content: { text: "screen" } });
+    assert.ok("unavailable" in refusal && refusal.unavailable.includes("unsupported action"));
+    assert.deepEqual(frames.slice(start).map((frame) => frame.action), ["list", "send_service"]);
+  } finally {
+    io.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

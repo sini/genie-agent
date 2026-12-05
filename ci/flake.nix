@@ -6,7 +6,7 @@
     # snapshot of the tree (den-hoag-lbtnv D1). So `outputs` below applies `../flake.nix`'s own
     # `outputs` to the `nixpkgs` declared here, line for line as `../flake.nix` declares it.
     nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
-    xmsg.url = "github:sini/xmsg/627b21acd9125156872a1169b89627c71db4593e";
+    xmsg.url = "github:sini/xmsg/689044f562c2a9825bae49d5574f1332b1b20af1";
     xmsg.inputs.nixpkgs.follows = "nixpkgs";
   };
 

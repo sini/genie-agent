@@ -243,6 +243,23 @@ export interface XmsgClient extends XmsgSessions {
   reply(id: string, text: string, key?: string): Promise<string | void>;
 }
 
+export interface XmsgServiceSend {
+  sendService(to: string, text: string, key: string, deadline?: number): Promise<string>;
+}
+
+export type XmsgDestinationSend = Pick<XmsgClient, "send"> & Partial<XmsgServiceSend>;
+
+// Service addressing is an explicit route choice. Legacy addresses can name sessions
+// or leaf mailboxes that do not support the strict service envelope.
+export function sendConfiguredDestination(
+  x: XmsgDestinationSend, to: string, text: string, key: string, deadline?: number,
+): Promise<string> {
+  const ref = to.trim();
+  if (!ref.startsWith("svc:")) return x.send(to, text, key);
+  if (!x.sendService) return Promise.reject(new XmsgError("unavailable", "transport does not support strict service delivery"));
+  return x.sendService(ref.slice("svc:".length).trim(), text, key, deadline);
+}
+
 const secs = (ms: number) => Math.min(60, Math.ceil(ms / 1000));
 
 // How long past a frame's own long-poll wait a reply may take before the connection counts as
@@ -306,7 +323,7 @@ class Lines {
   }
 }
 
-export class SocketXmsg implements XmsgClient {
+export class SocketXmsg implements XmsgClient, XmsgServiceSend {
   private endpoints?: Promise<Partial<XmsgEndpoints>>;
   private currentPaths?: Partial<XmsgEndpoints>;
   private readonly resolve: XmsgEndpointResolver;
@@ -403,8 +420,12 @@ export class SocketXmsg implements XmsgClient {
   }
 
   // One attested call: the server reads the caller's identity off this connection's peer.
-  private async agent(frame: object): Promise<any> {
-    const c = new Lines(await this.socketPath("agentSocket"), this.graceMs);
+  private async agent(frame: object, deadline?: number): Promise<any> {
+    const path = await this.socketPath("agentSocket");
+    if (deadline !== undefined && Date.now() >= deadline) {
+      throw new XmsgError("unavailable", "strict service send deadline expired");
+    }
+    const c = new Lines(path, this.graceMs);
     try {
       return await c.call(frame);
     } finally {
@@ -417,6 +438,34 @@ export class SocketXmsg implements XmsgClient {
     // Reads address from result (AM-4)
     const _address: string = r.address;
     return r.message_id;
+  }
+
+  async sendService(to: string, text: string, key: string, deadline?: number): Promise<string> {
+    const qualified = to.includes("@") ? to : await this.resolveService(to, deadline);
+    const r = await this.agent({ action: "send_service", to: qualified, text, idempotency_key: key }, deadline);
+    return r.message_id;
+  }
+
+  private async resolveService(name: string, deadline?: number): Promise<string> {
+    const r = await this.agent({ action: "list", kind: "service", status: "live", name }, deadline);
+    if (r.truncated !== false || !Array.isArray(r.nodes) || r.nodes.length === 0 ||
+        r.nodes.some((node: { status: string } | null) => node?.status !== "ok")) {
+      throw new XmsgError("unavailable", `service lookup for ${name} is incomplete; configure name@node`);
+    }
+    if (!Array.isArray(r.recipients)) throw new XmsgError("unavailable", "service lookup returned no inventory");
+    const nodes = new Set<string>(r.nodes.map((node: { node: string }) => node.node));
+    const matches = new Set<string>();
+    for (const entry of r.recipients) {
+      if (entry?.kind === "service" && entry.status === "live" &&
+          typeof entry.node === "string" && entry.node !== "" && !entry.node.includes("@") &&
+          nodes.has(entry.node) && entry.address === `${name}@${entry.node}`) {
+        matches.add(entry.address);
+      }
+    }
+    if (matches.size !== 1) {
+      throw new XmsgError(matches.size === 0 ? "not_found" : "ambiguous", `service ${name}; configure name@node`);
+    }
+    return [...matches][0];
   }
 
   async reply(id: string, text: string, key?: string): Promise<string | void> {

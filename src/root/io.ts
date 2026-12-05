@@ -12,8 +12,10 @@ import {
   awaitRegister,
   isConnectionError,
   SocketXmsg,
+  sendConfiguredDestination,
   type Inbound as RawXmsgInbound,
   type XmsgClient,
+  type XmsgDestinationSend,
 } from "../dispatcher/xmsg.ts";
 import type { XmsgSend } from "../escalation/index.ts";
 import { isValidRejectClass, type Envelope, type Verdict, verdictErrors } from "../guard/verdict.ts";
@@ -36,7 +38,7 @@ interface PendingGuard {
 // oversubscribed, and waits up to `timeoutMs` for the reply pushed to the inbox (`routeReply`) or
 // returned by `replies()`, failing closed to `{ unavailable }` on timeout, error, or malformed JSON.
 export class XmsgGuardClient implements GuardClient {
-  private readonly x: Pick<XmsgClient, "send"> & Partial<Pick<XmsgClient, "replies">>;
+  private readonly x: XmsgDestinationSend & Partial<Pick<XmsgClient, "replies">>;
   private readonly target: string;
   private readonly maxConcurrency: number;
   private readonly timeoutMs: number;
@@ -48,7 +50,7 @@ export class XmsgGuardClient implements GuardClient {
   private seq = 0;
 
   constructor(
-    x: Pick<XmsgClient, "send"> & Partial<Pick<XmsgClient, "replies">>,
+    x: XmsgDestinationSend & Partial<Pick<XmsgClient, "replies">>,
     opts: XmsgGuardClientOptions = {},
   ) {
     this.x = x;
@@ -173,7 +175,7 @@ export class XmsgGuardClient implements GuardClient {
       msgId = await Promise.race([
         Promise.resolve().then(() => {
           if (Date.now() >= deadline) throw new Error(`guard check timed out after ${this.timeoutMs}ms (send)`);
-          return this.x.send(this.target, JSON.stringify(e), key);
+          return sendConfiguredDestination(this.x, this.target, JSON.stringify(e), key, deadline);
         }),
         new Promise<never>((_, reject) => {
           sendTimer = setTimeout(() => reject(new Error(`guard check timed out after ${this.timeoutMs}ms (send)`)), remainingMs);
@@ -395,7 +397,7 @@ interface PendingRequest {
 // `Inbound`, and replies to the thread's latest forward on `post()` and `request()`. When `guardEnable`
 // is false (G11), no `XmsgGuardClient` is constructed.
 export class XmsgIo implements Io {
-  readonly client: XmsgClient & { register(): Promise<unknown>; close(): void };
+  readonly client: XmsgClient & XmsgDestinationSend & { register(): Promise<unknown>; close(): void };
   readonly guard?: XmsgGuardClient;
   readonly intake: Intake;
   readonly post: Post;
@@ -424,7 +426,7 @@ export class XmsgIo implements Io {
 
   constructor(
     opts: XmsgIoOptions = {},
-    client?: XmsgClient & { register(): Promise<unknown>; close(): void },
+    client?: XmsgClient & XmsgDestinationSend & { register(): Promise<unknown>; close(): void },
   ) {
     const service = opts.service ?? "genie";
     const guardEnable = opts.guardEnable ?? (opts.guard !== null);
@@ -455,7 +457,7 @@ export class XmsgIo implements Io {
         if (!threadId && key.includes("#")) {
           threadId = key.slice(0, key.lastIndexOf("#"));
         }
-        const msgId = await this.client.send(to, text, key);
+        const msgId = await sendConfiguredDestination(this.client, to, text, key);
         if (threadId) {
           this.escalationThreadByMsgId.set(msgId, threadId);
         }

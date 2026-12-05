@@ -21,7 +21,7 @@ rec {
           address = lib.mkOption {
             type = lib.types.str;
             default = defaultAddress;
-            description = "xmsg address for ${tier}-tier escalations.";
+            description = "xmsg address for ${tier}-tier escalations. Prefix with svc: for strict delivery to a direct service.";
           };
 
           serviceName = lib.mkOption {
@@ -561,7 +561,7 @@ rec {
         type = lib.types.nullOr lib.types.str;
         default = "genie-guard";
         example = "genie-guard@sini.bitstream";
-        description = "xmsg address of the guard-in service (null when guard.enable is false).";
+        description = "xmsg address of the guard-in service (null when guard.enable is false). Prefix with svc: for strict delivery to a direct service.";
       };
 
       guardMaxConcurrency = lib.mkOption {
