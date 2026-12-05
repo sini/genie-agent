@@ -290,6 +290,10 @@ keep their existing routing, including instance labels and leaf mailboxes.
 For example, keep `guardRef = "genie-guard@genie-guard.genie"` unprefixed
 when guard-in is hosted in a leaf mailbox.
 
+At startup and on reconnect, Genie warns if a strict route is configured and
+the local daemon hello omits `strict_service_send`. Upgrade the local daemon
+if it emits this warning.
+
 Before opting in or deploying a configuration that uses the strict built-in
 defaults, upgrade the sender's daemon and every forwarding and destination
 daemon on the route to a build containing xmsg's strict service delivery

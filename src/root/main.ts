@@ -53,6 +53,7 @@ async function run(opts: CliOptions): Promise<void> {
     pollWaitMs: raw.xmsg?.pollWaitMs,
     guard: guardEnable ? raw.xmsg?.guard : null,
     guardEnable,
+    expertRoutes: raw.experts && Object.values(raw.experts),
   });
   let stopping = false;
   let started = false;

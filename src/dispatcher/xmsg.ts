@@ -323,6 +323,8 @@ class Lines {
   }
 }
 
+export const STRICT_SERVICE_SEND = "strict_service_send";
+
 export class SocketXmsg implements XmsgClient, XmsgServiceSend {
   private endpoints?: Promise<Partial<XmsgEndpoints>>;
   private currentPaths?: Partial<XmsgEndpoints>;
@@ -332,6 +334,7 @@ export class SocketXmsg implements XmsgClient, XmsgServiceSend {
   private registering?: Promise<{ address: string; node: string }>;
   private readonly name: string;
   private reg: Lines | null = null;
+  private capabilities: readonly unknown[] = [];
   address?: string;
   node?: string;
   registrationLimits: { max_body_bytes?: number; reply_ttl_secs?: number; idempotency_ttl_secs?: number } = {};
@@ -387,6 +390,7 @@ export class SocketXmsg implements XmsgClient, XmsgServiceSend {
     catch (error) { if (isConnectionError(error)) this.disconnected(connection, paths); throw error; }
     this.address = r.address;
     this.node = r.node;
+    this.capabilities = Array.isArray(r.capabilities) ? r.capabilities : [];
     this.registrationLimits = { max_body_bytes: r.max_body_bytes, reply_ttl_secs: r.reply_ttl_secs, idempotency_ttl_secs: r.idempotency_ttl_secs };
     return { address: r.address, node: r.node };
   }
@@ -403,6 +407,10 @@ export class SocketXmsg implements XmsgClient, XmsgServiceSend {
     if (!connection) throw new Error("xmsg: poll before register");
     try { return await connection.call(frame); }
     catch (error) { if (paths && isConnectionError(error)) this.disconnected(connection, paths); throw error; }
+  }
+
+  supportsCapability(name: string): boolean {
+    return this.reg !== null && this.capabilities.includes(name);
   }
 
   async poll(waitMs: number): Promise<Inbound | null> {

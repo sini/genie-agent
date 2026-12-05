@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
+import { XmsgIo } from "../src/root/io.ts";
 import { rootXmsgEndpoints } from "../src/root/main.ts";
 
 // Exercise the real entrypoint with gated dependencies, without exporting a test-only API.
@@ -68,5 +72,37 @@ test("root startup: shutdown handlers precede registration, which may wait on xm
     );
     await run({ configPath: "fixture", xmsgDir: "/fixture" });
     assert.deepEqual(order, ["closed"], `${signal} during registration must stop cleanly`);
+  }
+});
+
+test("startup warns only when a strict route needs an unadvertised capability", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "genie-hello-"));
+  let hello: object = {};
+  const server = createServer((socket) => {
+    socket.once("data", () => socket.write(JSON.stringify({
+      status: "ok", address: "genie@fixture", node: "fixture", ...hello,
+    }) + "\n"));
+  });
+  await new Promise<void>((ready) => server.listen(join(dir, "register.sock"), ready));
+  try {
+    for (const [expertRoutes, guard, capabilities, warns] of [
+      [undefined, null, undefined, true],
+      [["expert"], { target: "svc:guard@fixture" }, undefined, true],
+      [["expert"], { target: "guard@fixture" }, undefined, false],
+      [undefined, null, ["strict_service_send"], false],
+    ] as const) {
+      hello = capabilities === undefined ? {} : { capabilities };
+      const logs: string[] = [];
+      const io = new XmsgIo({ xmsgDir: dir, expertRoutes, guard, log: (line) => logs.push(line) });
+      try {
+        await io.register(false);
+        assert.equal(logs.some((line) => line.includes("strict_service_send")), warns);
+      } finally {
+        io.close();
+      }
+    }
+  } finally {
+    await new Promise<void>((done) => server.close(() => done()));
+    rmSync(dir, { recursive: true, force: true });
   }
 });

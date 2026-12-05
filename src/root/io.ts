@@ -12,11 +12,13 @@ import {
   awaitRegister,
   isConnectionError,
   SocketXmsg,
+  STRICT_SERVICE_SEND,
   sendConfiguredDestination,
   type Inbound as RawXmsgInbound,
   type XmsgClient,
   type XmsgDestinationSend,
 } from "../dispatcher/xmsg.ts";
+import { EXPERTS } from "../escalation/route.ts";
 import type { XmsgSend } from "../escalation/index.ts";
 import { isValidRejectClass, type Envelope, type Verdict, verdictErrors } from "../guard/verdict.ts";
 import type { GuardClient, Unavailable } from "../supervisor/guard-client.ts";
@@ -380,6 +382,7 @@ export interface XmsgIoOptions extends XmsgEndpointOverrides {
   requestTimeoutMs?: number;
   guard?: XmsgGuardClientOptions | null;
   guardEnable?: boolean;
+  expertRoutes?: readonly string[];
   store?: ThreadStateStore;
   wait?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
@@ -405,6 +408,7 @@ export class XmsgIo implements Io {
   readonly request: (thread: string, payload: unknown) => Promise<string>;
 
   private readonly service: string;
+  private readonly needsStrictServiceSend: boolean;
   private readonly pollWaitMs: number;
   private readonly requestTimeoutMs: number;
   private readonly store?: ThreadStateStore;
@@ -434,6 +438,9 @@ export class XmsgIo implements Io {
       throw new Error("xmsg.guard.target is required when guard.enable is true");
     }
     this.service = service;
+    const routes = opts.expertRoutes ?? Object.values(EXPERTS);
+    this.needsStrictServiceSend = routes.some((route) => route.trim().startsWith("svc:"))
+      || (guardEnable && opts.guard?.target?.trim().startsWith("svc:") === true);
     this.client = client ?? new SocketXmsg(opts, service);
     this.pollWaitMs = opts.pollWaitMs ?? 1_000;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
@@ -531,11 +538,19 @@ export class XmsgIo implements Io {
   brokerReply = (id: string, text: string, key: string) => this.client.reply(id, text, key);
   resume(): void { this.startPump(); }
 
+  private warnIfStrictServiceSendUnavailable(): void {
+    if (this.needsStrictServiceSend && this.client instanceof SocketXmsg
+      && !this.client.supportsCapability(STRICT_SERVICE_SEND)) {
+      this.log(`WARNING ${this.service}: configured strict xmsg routes need ${STRICT_SERVICE_SEND}, which the local daemon did not advertise. Upgrade the local xmsg daemon.`);
+    }
+  }
+
   async register(startPump = true): Promise<void> {
     await awaitRegister(this.client, this.wait, this.log, this.closeAbort.signal, {
       service: this.service,
       startMs: this.reconnectStartMs,
     });
+    this.warnIfStrictServiceSendUnavailable();
     if (startPump) this.startPump();
   }
 
@@ -615,6 +630,7 @@ export class XmsgIo implements Io {
       startMs: this.reconnectStartMs,
       initialError: e,
     });
+    this.warnIfStrictServiceSendUnavailable();
     this.log(`${this.service}: re-registered on xmsg`);
   }
 
