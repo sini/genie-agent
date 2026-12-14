@@ -756,7 +756,6 @@ export class XmsgIo implements Io {
       }
       try {
         await this.client.ack(msg.id);
-        await this.brokerAcknowledged?.(msg);
       } catch (e) {
         if (this.closed) break;
         if (isTerminalXmsgError(e)) {
@@ -776,6 +775,19 @@ export class XmsgIo implements Io {
           }
         } else {
           await this.sleepBackoff();
+        }
+        continue;
+      }
+      try {
+        await this.brokerAcknowledged?.(msg);
+      } catch (e) {
+        if (this.closed) break;
+        if (isConnectionError(e)) {
+          try {
+            await this.reconnect(e);
+          } catch {
+            if (this.closed) break;
+          }
         }
       }
     }
