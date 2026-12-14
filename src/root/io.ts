@@ -751,7 +751,7 @@ export class XmsgIo implements Io {
         await this.handleRaw(msg);
       } catch {
         this.log(`${this.service}: incoming delivery deferred; no ACK`);
-        await this.sleepBackoff();
+        await new Promise((resolve) => setTimeout(resolve, 50));
         continue;
       }
       try {
