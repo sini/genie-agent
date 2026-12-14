@@ -535,6 +535,7 @@
                     ./src/root/io.ts
                     ./src/root/index.ts
                     ./src/escalation/index.ts
+                    ./src/escalation/route.ts
                     ./src/state/index.ts
                     ./src/tier/index.ts
                     ./src/supervisor/guard-client.ts
