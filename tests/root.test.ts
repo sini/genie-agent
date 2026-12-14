@@ -2603,7 +2603,7 @@ test("XmsgIo backs off with jitter on non-connection errors, resets only on traf
         pollWaitMs: 20,
         pollAttemptTimeoutMs: 15,
         reconnectStartMs: 10,
-        random: () => 0.5,
+        random: () => 0,
         guardEnable: false,
         guard: null,
         wait: async (ms) => { waits.push(ms); },
