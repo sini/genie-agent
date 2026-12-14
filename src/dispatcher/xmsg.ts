@@ -557,7 +557,7 @@ export function computeJitteredWait(
   const capped = Math.max(1, Math.min(baseMs, maxMs));
   const clampedJitter = Math.max(0, Math.min(1, jitter));
   if (clampedJitter === 0) return capped;
-  const factor = 1 + (random() * 2 - 1) * clampedJitter;
+  const factor = 1 - random() * clampedJitter;
   return Math.max(1, Math.min(maxMs, Math.round(capped * factor)));
 }
 

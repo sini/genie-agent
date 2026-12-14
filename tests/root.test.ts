@@ -2459,7 +2459,7 @@ test("oracle (GI-10): XmsgIo re-registers with exponential backoff when poll dro
       wait: async (ms) => {
         waits.push(ms);
       },
-      random: () => 0.5,
+      random: () => 0,
       log: (line) => {
         logs.push(line);
       },
@@ -2496,7 +2496,7 @@ test("XmsgIo backs off with jitter on non-connection errors, resets only on traf
     let clockMs = 10_000;
     let pollCalls = 0;
     let regCalls = 0;
-    const randSeq = [0, 1, 0.5, 0.25];
+    const randSeq = [1, 0, 0.5, 0.25];
     let randIdx = 0;
     const client = {
       register: async () => {
@@ -2542,12 +2542,12 @@ test("XmsgIo backs off with jitter on non-connection errors, resets only on traf
       assert.deepEqual(b1, [{ thread: "$t_backoff", envelope: fwd("backoff", "recovered") }]);
       const b2 = await xio.intake.next();
       assert.deepEqual(b2, [{ thread: "$t_backoff2", envelope: fwd("backoff2", "second") }]);
-      // poll 1 failed -> 100*0.75=75 (next=200)
-      // poll 2 ECONNREFUSED -> reconnect uses 200*1.25=250 (next=300), register succeeds
-      // poll 3 failed right after register -> did NOT reset, uses 300*1.0=300 (next=300)
+      // poll 1 failed -> 100*(1-0.25)=75 (next=200)
+      // poll 2 ECONNREFUSED -> reconnect uses 200*(1-0)=200 (next=300), register succeeds
+      // poll 3 failed right after register -> did NOT reset, uses 300*(1-0.125)=263 (next=300)
       // poll 4 delivered msg_keep_id_1 -> reset to 100
-      // poll 5 failed -> 100*0.875=88
-      assert.deepEqual(waits, [75, 250, 300, 88]);
+      // poll 5 failed -> 100*(1-0.0625)=94
+      assert.deepEqual(waits, [75, 200, 263, 94]);
       assert.deepEqual(acks, ["msg_keep_id_1", "msg_keep_id_2"]);
       assert.equal(regCalls, 2);
     } finally {
