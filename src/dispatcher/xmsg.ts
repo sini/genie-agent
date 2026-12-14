@@ -602,7 +602,7 @@ export function isTerminalXmsgError(e: unknown): boolean {
 export function computeJitteredWait(
   baseMs: number,
   maxMs: number,
-  jitter = DEFAULT_BACKOFF_JITTER,
+  jitter = 0,
   random: () => number = Math.random,
 ): number {
   const capped = Math.max(1, Math.min(baseMs, maxMs));

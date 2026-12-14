@@ -597,6 +597,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/guard
                     ./src/isolation.ts
@@ -1336,6 +1337,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/isolation.ts
                     ./src/isolation-node.d.ts
@@ -1458,6 +1460,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/isolation.ts
                     ./src/isolation-node.d.ts
@@ -1526,6 +1529,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/isolation.ts
                     ./src/isolation-node.d.ts

@@ -668,8 +668,8 @@ test("oracle 2: stub absent at start retries with backoff and registers once stu
     await servePromise;
 
     assert.ok(waits.length >= 2, `should have waited at least twice, got: ${waits.length}`);
-    assert.equal(waits[0], 1000, "first backoff should be 1000ms");
-    assert.equal(waits[1], 2000, "second backoff should be 2000ms");
+    assert.ok(waits[0] >= 750 && waits[0] <= 1000, `first backoff should be jittered in [750, 1000], got: ${waits[0]}`);
+    assert.ok(waits[1] >= 1500 && waits[1] <= 2000 && waits[1] > waits[0], `second backoff should be jittered in [1500, 2000] (> first), got: ${waits[1]}`);
     assert.ok(
       logs.some((l) => l.includes("waiting for xmsg") && l.includes("ENOENT")),
       `should log waiting for xmsg with ENOENT, got: ${JSON.stringify(logs)}`,
