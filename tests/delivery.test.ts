@@ -20,7 +20,7 @@ import {
   type Options,
   type XmsgClient,
 } from "../src/dispatcher/index.ts";
-import { awaitRegister, checkSessionPresence, isConnectionError } from "../src/dispatcher/xmsg.ts";
+import { awaitRegister, checkSessionPresence, isConnectionError, isTerminalXmsgError } from "../src/dispatcher/xmsg.ts";
 import type { Herdr, HerdrAgent, StartSpec } from "../src/dispatcher/herdr.ts";
 import { errors as schemaErrors, load as loadSchema } from "../src/tier1/schema.ts";
 
@@ -896,7 +896,7 @@ test("xmsg endpoints: disconnect reconnects once to the changed path while pins 
     const startedAbort = new Promise<void>((done) => { waitStarted = done; });
     const heldAbort = new Promise<void>((done) => { releaseAbort = done; });
     const controller = new AbortController();
-    const aborted = awaitRegister(client, async (ms) => { assert.equal(ms, 1000); waitStarted(); await heldAbort; }, () => {}, controller.signal, { initialError: disconnect });
+    const aborted = awaitRegister(client, async (ms) => { assert.ok(ms >= 750 && ms <= 1250, `expected jittered ~1000ms, got ${ms}`); waitStarted(); await heldAbort; }, () => {}, controller.signal, { initialError: disconnect });
     await startedAbort;
     assert.equal(probes, 1, "replacement probe must wait for reconnect backoff");
     controller.abort(); releaseAbort();
@@ -906,7 +906,7 @@ test("xmsg endpoints: disconnect reconnects once to the changed path while pins 
     const waiting = new Promise<void>((done) => { allWaiting = done; });
     const heldReconnect = new Promise<void>((done) => { releaseReconnect = done; });
     const reconnects = Array.from({ length: 32 }, () => awaitRegister(client, async (ms) => {
-      assert.equal(ms, 1000); if (++waited === 32) allWaiting(); await heldReconnect;
+      assert.ok(ms >= 750 && ms <= 1250, `expected jittered ~1000ms, got ${ms}`); if (++waited === 32) allWaiting(); await heldReconnect;
     }, () => {}, undefined, { initialError: disconnect }));
     await waiting;
     assert.equal(probes, 1, "all concurrent reconnects wait before discovery");
@@ -939,9 +939,65 @@ test("xmsg endpoints: startup is immediate and failed registrations retain expon
   calls = 0;
   await awaitRegister({ register: async () => {
     if (++calls < 4) throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
-  } }, async (ms) => { waits.push(ms); }, () => {}, undefined, { startMs: 3, maxMs: 5 });
+  } }, async (ms) => { waits.push(ms); }, () => {}, undefined, { startMs: 3, maxMs: 5, random: () => 0.5 });
   assert.equal(calls, 4);
   assert.deepEqual(waits, [3, 5, 5]);
+});
+
+test("awaitRegister applies jitter, enforces per-attempt deadline, and never retries terminal auth errors", async () => {
+  const waits: number[] = [];
+  let calls = 0;
+  let randCalls = 0;
+  const seq = [0, 1, 0.25];
+  await awaitRegister(
+    {
+      register: async () => {
+        calls++;
+        if (calls < 4) throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" });
+      },
+    },
+    async (ms) => { waits.push(ms); },
+    () => {},
+    undefined,
+    { startMs: 100, maxMs: 300, jitter: 0.25, random: () => seq[randCalls++ % seq.length] },
+  );
+  assert.deepEqual(waits, [75, 250, 263]);
+
+  // Hung register attempt hits bounded attemptTimeoutMs and retries.
+  let timedCalls = 0;
+  const timedWaits: number[] = [];
+  await awaitRegister(
+    {
+      register: async () => {
+        timedCalls++;
+        if (timedCalls === 1) await new Promise(() => {});
+      },
+    },
+    async (ms) => { timedWaits.push(ms); },
+    () => {},
+    undefined,
+    { startMs: 10, maxMs: 50, attemptTimeoutMs: 15, random: () => 0.5 },
+  );
+  assert.equal(timedCalls, 2);
+  assert.deepEqual(timedWaits, [10]);
+
+  // Terminal authority errors are never retried.
+  for (const code of ["denied", "forbidden", "unauthorized", "revoked", "released"]) {
+    let termCalls = 0;
+    const termWaits: number[] = [];
+    const err = new XmsgError(code, `${code} by authority`);
+    assert.equal(isTerminalXmsgError(err), true);
+    await assert.rejects(
+      awaitRegister(
+        { register: async () => { termCalls++; throw err; } },
+        async (ms) => { termWaits.push(ms); },
+        () => {},
+      ),
+      (caught: unknown) => caught === err,
+    );
+    assert.equal(termCalls, 1);
+    assert.deepEqual(termWaits, []);
+  }
 });
 
 test("xmsg endpoints: only the exact unsupported-command reply permits old CLI fallback", async () => {

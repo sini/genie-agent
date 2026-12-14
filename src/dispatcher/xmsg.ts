@@ -524,14 +524,86 @@ export class SocketXmsg implements XmsgClient, XmsgServiceSend {
   }
 }
 
-// Waits with exponential backoff: starts at `startMs`, doubles up to `maxMs`.
+export const DEFAULT_BACKOFF_JITTER = 0.25;
+export const DEFAULT_REGISTER_MAX_MS = 30_000;
+export const DEFAULT_REGISTER_ATTEMPT_TIMEOUT_MS = 30_000;
+
+const TERMINAL_AUTH_CODES = new Set([
+  "denied",
+  "permission_denied",
+  "forbidden",
+  "unauthorized",
+  "unauthenticated",
+  "revoked",
+  "released",
+]);
+
+export function isTerminalXmsgError(e: unknown): boolean {
+  if (e instanceof XmsgEndpointError) return true;
+  if (e instanceof XmsgError) {
+    const code = e.code.toLowerCase();
+    if (TERMINAL_AUTH_CODES.has(code)) return true;
+    return /\b(revoked|released|denied|unauthorized|forbidden)\b/i.test(e.message);
+  }
+  return false;
+}
+
+export function computeJitteredWait(
+  baseMs: number,
+  maxMs: number,
+  jitter = DEFAULT_BACKOFF_JITTER,
+  random: () => number = Math.random,
+): number {
+  const capped = Math.max(1, Math.min(baseMs, maxMs));
+  const clampedJitter = Math.max(0, Math.min(1, jitter));
+  if (clampedJitter === 0) return capped;
+  const factor = 1 + (random() * 2 - 1) * clampedJitter;
+  return Math.max(1, Math.min(maxMs, Math.round(capped * factor)));
+}
+
+export async function withAttemptDeadline<T>(
+  action: () => Promise<T>,
+  timeoutMs: number | undefined,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) throw new Error("aborted");
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return await action();
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      action(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(new Error(`${label} timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" }));
+        }, timeoutMs);
+        if (signal) {
+          onAbort = () => reject(new Error("aborted"));
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+// Waits with capped exponential backoff and jitter: starts at `startMs`, doubles up to `maxMs`.
 export async function backoff<T>(
   action: () => Promise<T>,
   opts: {
     startMs: number;
     maxMs: number;
+    jitter?: number;
+    random?: () => number;
+    attemptTimeoutMs?: number;
     shouldRetry: (e: unknown) => boolean;
     onWait: (e: unknown) => void;
+    onBackoff?: (waitMs: number, nextBaseMs: number, e: unknown) => void;
     sleep?: (ms: number) => Promise<void>;
     signal?: AbortSignal;
   },
@@ -553,11 +625,14 @@ export async function backoff<T>(
   for (let wait = opts.startMs; ; wait = Math.min(wait * 2, opts.maxMs)) {
     if (opts.signal?.aborted) throw new Error("aborted");
     try {
-      return await action();
+      return await withAttemptDeadline(action, opts.attemptTimeoutMs, "xmsg attempt", opts.signal);
     } catch (e) {
       if (opts.signal?.aborted || !opts.shouldRetry(e)) throw e;
+      const nextBase = Math.min(wait * 2, opts.maxMs);
+      const delay = computeJitteredWait(wait, opts.maxMs, opts.jitter, opts.random);
       opts.onWait(e);
-      await sleep(wait);
+      opts.onBackoff?.(delay, nextBase, e);
+      await sleep(delay);
     }
   }
 }
@@ -572,13 +647,22 @@ export function isConnectionError(e: unknown): boolean {
 }
 
 // Registers with xmsg, retrying on connection errors (absent socket, refused, or closed).
-// Backoff `startMs` (default 1 s) doubling to `maxMs` (default 30 s).
+// Backoff `startMs` (default 1 s) doubling to `maxMs` (default 30 s) with jitter.
 export async function awaitRegister(
   x: { register(): Promise<unknown> },
   sleep?: (ms: number) => Promise<void>,
   log?: (line: string) => void,
   signal?: AbortSignal,
-  opts?: { service?: string; startMs?: number; maxMs?: number; initialError?: unknown },
+  opts?: {
+    service?: string;
+    startMs?: number;
+    maxMs?: number;
+    jitter?: number;
+    random?: () => number;
+    attemptTimeoutMs?: number;
+    onBackoff?: (nextBaseMs: number) => void;
+    initialError?: unknown;
+  },
 ): Promise<void> {
   const service = opts?.service ?? "genie-guard";
   const l = log ?? ((line: string) => process.stderr.write(`${line}\n`));
@@ -594,9 +678,13 @@ export async function awaitRegister(
     },
     {
       startMs: opts?.startMs ?? 1_000,
-      maxMs: opts?.maxMs ?? 30_000,
-      shouldRetry: isConnectionError,
+      maxMs: opts?.maxMs ?? DEFAULT_REGISTER_MAX_MS,
+      jitter: opts?.jitter ?? DEFAULT_BACKOFF_JITTER,
+      random: opts?.random,
+      attemptTimeoutMs: opts?.attemptTimeoutMs ?? DEFAULT_REGISTER_ATTEMPT_TIMEOUT_MS,
+      shouldRetry: (e) => !isTerminalXmsgError(e) && isConnectionError(e),
       onWait: (e) => l(`${service}: waiting for xmsg: ${e instanceof Error ? e.message : e}`),
+      onBackoff: (_wait, nextBase) => opts?.onBackoff?.(nextBase),
       sleep,
       signal,
     },

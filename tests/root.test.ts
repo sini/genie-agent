@@ -19,6 +19,7 @@ import type { Envelope, Verdict } from "../src/guard/verdict.ts";
 import { CHECKIN_MS, type Clock, defaultCheckinPrompt, QUESTION_TIMEOUT_MS } from "../src/lifecycle/index.ts";
 import { git } from "../src/mirror/index.ts";
 import { DEADLINE_NOTICE, guardIn, type Inbound, main, parseMatrixForward, REFUSAL, validateRootConfig, WITHHELD, XmsgIo } from "../src/root/index.ts";
+import { XmsgError } from "../src/dispatcher/xmsg.ts";
 import { configuredEval } from "../src/root/eval.ts";
 import { parseArgs, rootXmsgEndpoints } from "../src/root/main.ts";
 import { piAiPath } from "../src/tier1/custody.ts";
@@ -2458,6 +2459,7 @@ test("oracle (GI-10): XmsgIo re-registers with exponential backoff when poll dro
       wait: async (ms) => {
         waits.push(ms);
       },
+      random: () => 0.5,
       log: (line) => {
         logs.push(line);
       },
@@ -2478,6 +2480,208 @@ test("oracle (GI-10): XmsgIo re-registers with exponential backoff when poll dro
     ]);
   } finally {
     xio.close();
+  }
+});
+
+test("XmsgIo backs off with jitter on non-connection errors, resets only on traffic/readiness, surfaces terminal auth errors, and keeps quiet streams connected", async () => {
+  const fwd = (id: string, text: string) =>
+    `[matrix] room=#support:example.org thread=$t_${id} user=${ALICE} (trusted)\n\n` +
+    `<request>\n${JSON.stringify({ sender: ALICE, sender_id: idOf(ALICE), tier: "trusted", text })}\n</request>`;
+
+  // 1. Transient non-connection poll errors back off (capped exponential + jitter, no 50ms spin)
+  //    and reconnect+immediate-poll-failure does NOT reset backoff until useful traffic arrives.
+  {
+    const waits: number[] = [];
+    const acks: string[] = [];
+    let clockMs = 10_000;
+    let pollCalls = 0;
+    let regCalls = 0;
+    const randSeq = [0, 1, 0.5, 0.25];
+    let randIdx = 0;
+    const client = {
+      register: async () => {
+        regCalls++;
+        return { address: "genie@node", node: "node" };
+      },
+      close: () => {},
+      list: async () => [],
+      send: async () => "m1",
+      reply: async () => {},
+      ack: async (id: string) => { acks.push(id); },
+      replies: async () => [],
+      poll: async () => {
+        pollCalls++;
+        if (pollCalls === 1) throw new XmsgError("unavailable", "daemon restarting");
+        if (pollCalls === 2) throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+        if (pollCalls === 3) throw new XmsgError("unavailable", "still warming");
+        if (pollCalls === 4) return { id: "msg_keep_id_1", text: fwd("backoff", "recovered") };
+        if (pollCalls === 5) throw new XmsgError("unavailable", "post-traffic transient");
+        if (pollCalls === 6) return { id: "msg_keep_id_2", text: fwd("backoff2", "second") };
+        return null;
+      },
+    };
+    const xio = new XmsgIo(
+      {
+        service: "genie",
+        pollWaitMs: 1_000,
+        reconnectStartMs: 100,
+        reconnectMaxMs: 300,
+        jitter: 0.25,
+        random: () => randSeq[randIdx++ % randSeq.length],
+        now: () => clockMs,
+        guardEnable: false,
+        guard: null,
+        wait: async (ms) => { waits.push(ms); },
+        log: () => {},
+      },
+      client,
+    );
+    await xio.register();
+    try {
+      const b1 = await xio.intake.next();
+      assert.deepEqual(b1, [{ thread: "$t_backoff", envelope: fwd("backoff", "recovered") }]);
+      const b2 = await xio.intake.next();
+      assert.deepEqual(b2, [{ thread: "$t_backoff2", envelope: fwd("backoff2", "second") }]);
+      // poll 1 failed -> 100*0.75=75 (next=200)
+      // poll 2 ECONNREFUSED -> reconnect uses 200*1.25=250 (next=300), register succeeds
+      // poll 3 failed right after register -> did NOT reset, uses 300*1.0=300 (next=300)
+      // poll 4 delivered msg_keep_id_1 -> reset to 100
+      // poll 5 failed -> 100*0.875=88
+      assert.deepEqual(waits, [75, 250, 300, 88]);
+      assert.deepEqual(acks, ["msg_keep_id_1", "msg_keep_id_2"]);
+      assert.equal(regCalls, 2);
+    } finally {
+      xio.close();
+    }
+  }
+
+  // 2. Explicit denial/revocation/release is terminal: never retried, surfaced on intake and callback.
+  {
+    const waits: number[] = [];
+    const terminalEvents: unknown[] = [];
+    let pollCalls = 0;
+    const revoked = new XmsgError("revoked", "session revoked by owner");
+    const xio = new XmsgIo(
+      {
+        service: "genie",
+        pollWaitMs: 1_000,
+        guardEnable: false,
+        guard: null,
+        wait: async (ms) => { waits.push(ms); },
+        log: () => {},
+        onTerminalError: (err) => terminalEvents.push(err),
+      },
+      {
+        register: async () => ({ address: "genie@node", node: "node" }),
+        close: () => {},
+        list: async () => [],
+        send: async () => "m1",
+        reply: async () => {},
+        ack: async () => {},
+        replies: async () => [],
+        poll: async () => {
+          pollCalls++;
+          throw revoked;
+        },
+      },
+    );
+    await xio.register();
+    await assert.rejects(xio.intake.next(), (err: unknown) => err === revoked);
+    assert.equal(pollCalls, 1, "terminal error must not spin or retry poll");
+    assert.deepEqual(waits, []);
+    assert.deepEqual(terminalEvents, [revoked]);
+  }
+
+  // 3. Bounded per-attempt poll deadline triggers reconnect and recovers.
+  {
+    const waits: number[] = [];
+    let pollCalls = 0;
+    let regCalls = 0;
+    const xio = new XmsgIo(
+      {
+        service: "genie",
+        pollWaitMs: 20,
+        pollAttemptTimeoutMs: 15,
+        reconnectStartMs: 10,
+        random: () => 0.5,
+        guardEnable: false,
+        guard: null,
+        wait: async (ms) => { waits.push(ms); },
+        log: () => {},
+      },
+      {
+        register: async () => {
+          regCalls++;
+          return { address: "genie@node", node: "node" };
+        },
+        close: () => {},
+        list: async () => [],
+        send: async () => "m1",
+        reply: async () => {},
+        ack: async () => {},
+        replies: async () => [],
+        poll: async () => {
+          pollCalls++;
+          if (pollCalls === 1) return await new Promise(() => {});
+          return { id: "msg_after_timeout", text: fwd("timeout", "ok") };
+        },
+      },
+    );
+    await xio.register();
+    try {
+      const b = await xio.intake.next();
+      assert.deepEqual(b, [{ thread: "$t_timeout", envelope: fwd("timeout", "ok") }]);
+      assert.equal(regCalls, 2);
+      assert.deepEqual(waits, [10]);
+    } finally {
+      xio.close();
+    }
+  }
+
+  // 4. Positive control: quiet healthy stream stays connected with zero churn.
+  {
+    const waits: number[] = [];
+    let clockMs = 1_000;
+    let pollCalls = 0;
+    let regCalls = 0;
+    const xio = new XmsgIo(
+      {
+        service: "genie",
+        pollWaitMs: 1_000,
+        now: () => clockMs,
+        guardEnable: false,
+        guard: null,
+        wait: async (ms) => { waits.push(ms); },
+        log: () => {},
+      },
+      {
+        register: async () => {
+          regCalls++;
+          return { address: "genie@node", node: "node" };
+        },
+        close: () => {},
+        list: async () => [],
+        send: async () => "m1",
+        reply: async () => {},
+        ack: async () => {},
+        replies: async () => [],
+        poll: async () => {
+          pollCalls++;
+          clockMs += 1_000;
+          if (pollCalls <= 3) return null;
+          return { id: "msg_quiet_ok", text: fwd("quiet", "hello") };
+        },
+      },
+    );
+    await xio.register();
+    try {
+      const b = await xio.intake.next();
+      assert.deepEqual(b, [{ thread: "$t_quiet", envelope: fwd("quiet", "hello") }]);
+      assert.equal(regCalls, 1, "quiet healthy stream must not reconnect");
+      assert.deepEqual(waits, [], "quiet healthy stream must not wait/backoff");
+    } finally {
+      xio.close();
+    }
   }
 });
 
