@@ -10,10 +10,16 @@ import { randomUUID } from "node:crypto";
 import process from "node:process";
 import {
   awaitRegister,
+  computeJitteredWait,
+  DEFAULT_BACKOFF_JITTER,
+  DEFAULT_REGISTER_ATTEMPT_TIMEOUT_MS,
+  DEFAULT_REGISTER_MAX_MS,
   isConnectionError,
+  isTerminalXmsgError,
   SocketXmsg,
   STRICT_SERVICE_SEND,
   sendConfiguredDestination,
+  withAttemptDeadline,
   type Inbound as RawXmsgInbound,
   type XmsgClient,
   type XmsgDestinationSend,
@@ -379,6 +385,8 @@ export function parseMatrixForward(
 export interface XmsgIoOptions extends XmsgEndpointOverrides {
   service?: string;
   pollWaitMs?: number;
+  pollAttemptTimeoutMs?: number;
+  registerAttemptTimeoutMs?: number;
   requestTimeoutMs?: number;
   guard?: XmsgGuardClientOptions | null;
   guardEnable?: boolean;
@@ -387,6 +395,11 @@ export interface XmsgIoOptions extends XmsgEndpointOverrides {
   wait?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   reconnectStartMs?: number;
+  reconnectMaxMs?: number;
+  jitter?: number;
+  random?: () => number;
+  now?: () => number;
+  onTerminalError?: (error: unknown) => void;
 }
 
 interface PendingRequest {
@@ -400,7 +413,7 @@ interface PendingRequest {
 // `Inbound`, and replies to the thread's latest forward on `post()` and `request()`. When `guardEnable`
 // is false (G11), no `XmsgGuardClient` is constructed.
 export class XmsgIo implements Io {
-  readonly client: XmsgClient & XmsgDestinationSend & { register(): Promise<unknown>; close(): void };
+  readonly client: XmsgClient & XmsgDestinationSend & { register(signal?: AbortSignal): Promise<unknown>; close(): void };
   readonly guard?: XmsgGuardClient;
   readonly intake: Intake;
   readonly post: Post;
@@ -410,11 +423,21 @@ export class XmsgIo implements Io {
   private readonly service: string;
   private readonly needsStrictServiceSend: boolean;
   private readonly pollWaitMs: number;
+  private readonly pollAttemptTimeoutMs: number;
+  private readonly registerAttemptTimeoutMs: number;
+  private readonly healthyPollResetMs: number;
   private readonly requestTimeoutMs: number;
   private readonly store?: ThreadStateStore;
   private readonly wait?: (ms: number) => Promise<void>;
   private readonly log: (line: string) => void;
   private readonly reconnectStartMs: number;
+  private readonly reconnectMaxMs: number;
+  private readonly jitter: number;
+  private readonly random: () => number;
+  private readonly now: () => number;
+  private readonly onTerminalError?: (error: unknown) => void;
+  private failureWaitMs: number;
+  private terminalError: unknown;
   private readonly closeAbort = new AbortController();
   private readonly latestForwardByThread = new Map<string, string>();
   private readonly lastReplyMessageIdByThread = new Map<string, string>();
@@ -430,7 +453,7 @@ export class XmsgIo implements Io {
 
   constructor(
     opts: XmsgIoOptions = {},
-    client?: XmsgClient & XmsgDestinationSend & { register(): Promise<unknown>; close(): void },
+    client?: XmsgClient & XmsgDestinationSend & { register(signal?: AbortSignal): Promise<unknown>; close(): void },
   ) {
     const service = opts.service ?? "genie";
     const guardEnable = opts.guardEnable ?? (opts.guard !== null);
@@ -443,11 +466,20 @@ export class XmsgIo implements Io {
       || (guardEnable && opts.guard?.target?.trim().startsWith("svc:") === true);
     this.client = client ?? new SocketXmsg(opts, service);
     this.pollWaitMs = opts.pollWaitMs ?? 1_000;
+    this.pollAttemptTimeoutMs = opts.pollAttemptTimeoutMs ?? Math.max(this.pollWaitMs * 2, this.pollWaitMs + 5_000);
+    this.registerAttemptTimeoutMs = opts.registerAttemptTimeoutMs ?? DEFAULT_REGISTER_ATTEMPT_TIMEOUT_MS;
+    this.healthyPollResetMs = Math.floor(this.pollWaitMs / 2);
     this.requestTimeoutMs = opts.requestTimeoutMs ?? 30_000;
     this.store = opts.store;
     this.wait = opts.wait;
     this.log = opts.log ?? ((line: string) => process.stderr.write(`${line}\n`));
     this.reconnectStartMs = opts.reconnectStartMs ?? 1_000;
+    this.reconnectMaxMs = opts.reconnectMaxMs ?? DEFAULT_REGISTER_MAX_MS;
+    this.jitter = opts.jitter ?? DEFAULT_BACKOFF_JITTER;
+    this.random = opts.random ?? Math.random;
+    this.now = opts.now ?? Date.now;
+    this.onTerminalError = opts.onTerminalError;
+    this.failureWaitMs = this.reconnectStartMs;
     this.guard = guardEnable ? new XmsgGuardClient(this.client, opts.guard ?? undefined) : undefined;
 
     this.xmsg = {
@@ -518,6 +550,7 @@ export class XmsgIo implements Io {
           }
           await this.waitForNext();
         }
+        if (this.terminalError !== undefined) throw this.terminalError;
         if (this.intakeClosed) return null;
         if (this.buffered.length > 0) {
           return this.buffered.splice(0, 1);
@@ -549,6 +582,10 @@ export class XmsgIo implements Io {
     await awaitRegister(this.client, this.wait, this.log, this.closeAbort.signal, {
       service: this.service,
       startMs: this.reconnectStartMs,
+      maxMs: this.reconnectMaxMs,
+      jitter: this.jitter,
+      random: this.random,
+      attemptTimeoutMs: this.registerAttemptTimeoutMs,
     });
     this.warnIfStrictServiceSendUnavailable();
     if (startPump) this.startPump();
@@ -623,11 +660,48 @@ export class XmsgIo implements Io {
     });
   }
 
+  private async sleepBackoff(): Promise<void> {
+    const delay = computeJitteredWait(this.failureWaitMs, this.reconnectMaxMs, this.jitter, this.random);
+    this.failureWaitMs = Math.min(this.failureWaitMs * 2, this.reconnectMaxMs);
+    if (this.wait) {
+      await this.wait(delay);
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      if (this.closeAbort.signal.aborted) return resolve();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        this.closeAbort.signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        this.closeAbort.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, delay);
+      this.closeAbort.signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private abortTerminal(e: unknown): void {
+    this.terminalError = e;
+    this.log(`${this.service}: xmsg terminal error (not retrying): ${e instanceof Error ? e.message : e}`);
+    this.onTerminalError?.(e);
+    this.close();
+  }
+
   private async reconnect(e: unknown): Promise<void> {
     this.log(`${this.service}: xmsg connection lost: ${e instanceof Error ? e.message : e}`);
     await awaitRegister(this.client, this.wait, () => {}, this.closeAbort.signal, {
       service: this.service,
-      startMs: this.reconnectStartMs,
+      startMs: this.failureWaitMs,
+      maxMs: this.reconnectMaxMs,
+      jitter: this.jitter,
+      random: this.random,
+      attemptTimeoutMs: this.registerAttemptTimeoutMs,
+      onBackoff: (nextBase) => {
+        this.failureWaitMs = nextBase;
+      },
       initialError: e,
     });
     this.warnIfStrictServiceSendUnavailable();
@@ -637,22 +711,44 @@ export class XmsgIo implements Io {
   private async pumpLoop(): Promise<void> {
     while (!this.closed) {
       let msg: RawXmsgInbound | null = null;
+      const pollStartedAt = this.now();
       try {
-        msg = await this.client.poll(this.pollWaitMs);
+        msg = await withAttemptDeadline(
+          (attemptSignal) => this.client.poll(this.pollWaitMs, attemptSignal),
+          this.pollAttemptTimeoutMs,
+          "xmsg poll",
+          this.closeAbort.signal,
+        );
       } catch (e) {
         if (this.closed) break;
+        if (isTerminalXmsgError(e)) {
+          this.abortTerminal(e);
+          break;
+        }
         if (isConnectionError(e)) {
           try {
             await this.reconnect(e);
-          } catch {
+          } catch (reErr) {
             if (this.closed) break;
+            if (isTerminalXmsgError(reErr)) {
+              this.abortTerminal(reErr);
+              break;
+            }
+            await this.sleepBackoff();
           }
           continue;
         }
-        await new Promise((r) => setTimeout(r, 50));
+        this.log(`${this.service}: xmsg poll error (backing off): ${e instanceof Error ? e.message : e}`);
+        await this.sleepBackoff();
         continue;
       }
-      if (!msg) continue;
+      if (!msg) {
+        if (this.now() - pollStartedAt >= this.healthyPollResetMs) {
+          this.failureWaitMs = this.reconnectStartMs;
+        }
+        continue;
+      }
+      this.failureWaitMs = this.reconnectStartMs;
       try {
         await this.handleRaw(msg);
       } catch {
@@ -662,6 +758,29 @@ export class XmsgIo implements Io {
       }
       try {
         await this.client.ack(msg.id);
+      } catch (e) {
+        if (this.closed) break;
+        if (isTerminalXmsgError(e)) {
+          this.abortTerminal(e);
+          break;
+        }
+        if (isConnectionError(e)) {
+          try {
+            await this.reconnect(e);
+          } catch (reErr) {
+            if (this.closed) break;
+            if (isTerminalXmsgError(reErr)) {
+              this.abortTerminal(reErr);
+              break;
+            }
+            await this.sleepBackoff();
+          }
+        } else {
+          await this.sleepBackoff();
+        }
+        continue;
+      }
+      try {
         await this.brokerAcknowledged?.(msg);
       } catch (e) {
         if (this.closed) break;

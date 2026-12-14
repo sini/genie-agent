@@ -535,6 +535,7 @@
                     ./src/root/io.ts
                     ./src/root/index.ts
                     ./src/escalation/index.ts
+                    ./src/escalation/route.ts
                     ./src/state/index.ts
                     ./src/tier/index.ts
                     ./src/supervisor/guard-client.ts
@@ -597,6 +598,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/guard
                     ./src/isolation.ts
@@ -1336,6 +1338,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/isolation.ts
                     ./src/isolation-node.d.ts
@@ -1458,6 +1461,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/isolation.ts
                     ./src/isolation-node.d.ts
@@ -1526,6 +1530,7 @@
                   root = ./.;
                   fileset = nixpkgs.lib.fileset.unions [
                     ./src/broker
+                    ./src/escalation/route.ts
                     ./src/eval
                     ./src/isolation.ts
                     ./src/isolation-node.d.ts
