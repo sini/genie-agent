@@ -4,6 +4,7 @@ import { createXmsgEndpointResolver, XmsgEndpointError } from "../src/dispatcher
 // after a delay. Run with `node --test tests/delivery.test.ts`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { chmodSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { createServer as netServer } from "node:net";
 import { createServer as httpServer } from "node:http";
@@ -20,7 +21,7 @@ import {
   type Options,
   type XmsgClient,
 } from "../src/dispatcher/index.ts";
-import { awaitRegister, checkSessionPresence, isConnectionError, isTerminalXmsgError } from "../src/dispatcher/xmsg.ts";
+import { awaitRegister, backoff, checkSessionPresence, isConnectionError, isTerminalXmsgError, withAttemptDeadline } from "../src/dispatcher/xmsg.ts";
 import type { Herdr, HerdrAgent, StartSpec } from "../src/dispatcher/herdr.ts";
 import { errors as schemaErrors, load as loadSchema } from "../src/tier1/schema.ts";
 
@@ -981,7 +982,8 @@ test("awaitRegister applies jitter, enforces per-attempt deadline, and never ret
   assert.equal(timedCalls, 2);
   assert.deepEqual(timedWaits, [10]);
 
-  // Terminal authority errors are never retried.
+  // Terminal authority errors are never retried; free-text detail on transient code is retried.
+  assert.equal(isTerminalXmsgError(new XmsgError("unavailable", "lease released or denied during restart")), false);
   for (const code of ["denied", "forbidden", "unauthorized", "revoked", "released"]) {
     let termCalls = 0;
     const termWaits: number[] = [];
@@ -998,6 +1000,121 @@ test("awaitRegister applies jitter, enforces per-attempt deadline, and never ret
     assert.equal(termCalls, 1);
     assert.deepEqual(termWaits, []);
   }
+});
+
+test("SocketXmsg: poll deadline closes stale socket and drops late reply, and transient/timed-out discovery recovers without caching failure", async () => {
+  const dir = mkdtempSync(`${tmpdir()}/genie-socket-deadline-`);
+  const registerSocket = `${dir}/register.sock`;
+  let connCount = 0;
+  let staleSocketClosed = false;
+  let releaseLateDiscovery!: () => void;
+  const lateDiscoveryHeld = new Promise<void>((done) => { releaseLateDiscovery = done; });
+  const sockets: import("node:net").Socket[] = [];
+  const server = netServer((sock) => {
+    sockets.push(sock);
+    const id = ++connCount;
+    let buf = "";
+    sock.setEncoding("utf8");
+    sock.on("close", () => { if (id === 1) staleSocketClosed = true; });
+    sock.on("data", (chunk: string) => {
+      buf += chunk;
+      for (let idx; (idx = buf.indexOf("\n")) >= 0; ) {
+        const frame = JSON.parse(buf.slice(0, idx));
+        buf = buf.slice(idx + 1);
+        if (frame.harness === "svc") {
+          sock.write(`${JSON.stringify({ status: "ok", address: `genie-${id}@node`, node: "node", capabilities: [] })}\n`);
+        } else if (frame.action === "poll") {
+          if (id === 1) {
+            // Delay reply past attempt deadline; attempt should close socket before late write.
+            setTimeout(() => {
+              if (!sock.destroyed) {
+                sock.write(`${JSON.stringify({ action: "deliver", messageId: "stale-late-msg", text: "stale" })}\n`);
+              }
+            }, 60);
+          } else {
+            sock.write(`${JSON.stringify({ action: "deliver", messageId: "fresh-msg", text: "fresh" })}\n`);
+          }
+        }
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(registerSocket, resolve));
+  let resolveAttempts = 0;
+  const client = new SocketXmsg(
+    { registerSocket },
+    "genie",
+    {
+      required: ["registerSocket"],
+      resolve: async () => {
+        resolveAttempts++;
+        if (resolveAttempts === 1) {
+          await lateDiscoveryHeld;
+          return { registerSocket };
+        }
+        if (resolveAttempts === 2) {
+          throw Object.assign(new Error("transient discovery ECONNREFUSED"), { code: "ECONNREFUSED" });
+        }
+        return { registerSocket };
+      },
+    },
+  );
+  try {
+    // 1st attempt times out during discovery, 2nd fails discovery transiently, 3rd succeeds.
+    await awaitRegister(client, async () => {}, () => {}, undefined, {
+      startMs: 5,
+      maxMs: 10,
+      attemptTimeoutMs: 15,
+      random: () => 0,
+    });
+    assert.equal(resolveAttempts, 3);
+    assert.equal(client.address, "genie-1@node");
+    // Unblock the 1st timed-out discovery and ensure it cannot overwrite or publish later.
+    releaseLateDiscovery();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(client.address, "genie-1@node");
+
+    // Poll on conn #1 hits 15ms deadline, closes socket #1, and drops late reply.
+    await assert.rejects(
+      withAttemptDeadline((s) => client.poll(1000, s), 15, "xmsg poll"),
+      (e: unknown) => isConnectionError(e),
+    );
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(staleSocketClosed, true, "timed-out poll must close the underlying socket");
+
+    // Reconnect on conn #2 receives fresh-msg cleanly without seeing stale-late-msg.
+    await client.register();
+    assert.equal(client.address, "genie-2@node");
+    const msg = await withAttemptDeadline((s) => client.poll(1000, s), 200, "xmsg poll");
+    assert.deepEqual(msg, { id: "fresh-msg", text: "fresh" });
+  } finally {
+    client.close();
+    for (const s of sockets) s.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("backoff: default sleep removes abort listeners on timer completion and abort (many-retry fixture)", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  let maxListenersSeen = 0;
+  await backoff(
+    async () => {
+      maxListenersSeen = Math.max(maxListenersSeen, getEventListeners(controller.signal, "abort").length);
+      if (++attempts < 40) throw Object.assign(new Error("transient"), { code: "ECONNREFUSED" });
+      return "ok";
+    },
+    {
+      startMs: 1,
+      maxMs: 1,
+      jitter: 0,
+      shouldRetry: isConnectionError,
+      onWait: () => {},
+      signal: controller.signal,
+    },
+  );
+  assert.equal(attempts, 40);
+  assert.ok(maxListenersSeen <= 1, `expected <=1 abort listener during retries, saw ${maxListenersSeen}`);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
 test("xmsg endpoints: only the exact unsupported-command reply permits old CLI fallback", async () => {

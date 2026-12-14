@@ -233,7 +233,7 @@ export class XmsgError extends Error {
 export interface XmsgClient extends XmsgSessions {
   // The next unacknowledged message, or null when none arrives within waitMs. It stays at the
   // head of the queue, and is delivered again, until it is acknowledged.
-  poll(waitMs: number): Promise<Inbound | null>;
+  poll(waitMs: number, signal?: AbortSignal): Promise<Inbound | null>;
   ack(id: string): Promise<void>;
   // Resolves to the forwarded message's id. A send repeated with the same key and body returns
   // the first send's id and delivers nothing.
@@ -298,11 +298,18 @@ class Lines {
     this.sock.on("close", () => this.fail(new Error(`${path}: connection closed`)));
   }
 
-  async call(frame: object): Promise<any> {
+  async call(frame: object, signal?: AbortSignal): Promise<any> {
+    if (signal?.aborted) {
+      const err = signal.reason instanceof Error ? signal.reason : new Error("aborted");
+      this.fail(err);
+      this.sock.destroy();
+      throw err;
+    }
     if (this.failed) throw this.failed;
     const waitSecs = (frame as { waitSecs?: unknown }).waitSecs;
     const deadlineMs = (typeof waitSecs === "number" ? waitSecs * 1000 : 0) + this.graceMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     const r = await new Promise((resolve) => {
       this.waiting.push(resolve);
       // Replies are matched by order, so a late one can't be told apart: drop the connection.
@@ -311,8 +318,19 @@ class Lines {
         this.fail(e);
         this.sock.destroy();
       }, deadlineMs);
+      if (signal) {
+        onAbort = () => {
+          const e = signal.reason instanceof Error ? signal.reason : new Error("aborted");
+          this.fail(e);
+          this.sock.destroy();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
       this.sock.write(`${JSON.stringify(frame)}\n`);
-    }).finally(() => clearTimeout(timer));
+    }).finally(() => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    });
     if (r instanceof Error) throw r;
     if ((r as any).status === "error") throw new XmsgError((r as any).error ?? "error", (r as any).detail);
     return r;
@@ -368,26 +386,56 @@ export class SocketXmsg implements XmsgClient, XmsgServiceSend {
   }
 
   // The registration lives as long as this connection; xmsg refuses a second live one.
-  register(): Promise<{ address: string; node: string }> {
+  register(signal?: AbortSignal): Promise<{ address: string; node: string }> {
     if (this.registering) return this.registering;
-    const pending = this.registerAttempt().finally(() => { if (this.registering === pending) this.registering = undefined; });
+    const pending = this.registerAttempt(signal).finally(() => { if (this.registering === pending) this.registering = undefined; });
     this.registering = pending;
     return pending;
   }
 
-  private async registerAttempt(): Promise<{ address: string; node: string }> {
+  private async registerAttempt(signal?: AbortSignal): Promise<{ address: string; node: string }> {
     const previous = this.reg;
     this.reg = null;
     previous?.close();
-    const paths = await (this.endpoints ??= this.resolve(this.overrides, this.required));
+    const discovery = (this.endpoints ??= this.resolve(this.overrides, this.required));
+    let paths: Partial<XmsgEndpoints>;
+    try {
+      paths = await withAttemptDeadline(
+        () => discovery,
+        undefined,
+        "xmsg discovery",
+        signal,
+      );
+    } catch (error) {
+      if (this.endpoints === discovery) {
+        this.endpoints = undefined;
+        this.currentPaths = undefined;
+      }
+      throw error;
+    }
+    if (signal?.aborted) {
+      if (this.endpoints === discovery) {
+        this.endpoints = undefined;
+        this.currentPaths = undefined;
+      }
+      throw signal.reason instanceof Error ? signal.reason : new Error("aborted");
+    }
     this.currentPaths = paths;
     const registerSocket = paths.registerSocket;
     if (registerSocket === undefined) throw new XmsgEndpointError("xmsg: registerSocket is unavailable for this client");
     const connection = new Lines(registerSocket, this.graceMs);
     this.reg = connection;
     let r: any;
-    try { r = await connection.call({ harness: "svc", name: this.name }); }
-    catch (error) { if (isConnectionError(error)) this.disconnected(connection, paths); throw error; }
+    try { r = await connection.call({ harness: "svc", name: this.name }, signal); }
+    catch (error) {
+      if (isConnectionError(error) || signal?.aborted) this.disconnected(connection, paths);
+      else if (this.reg === connection) { this.reg = null; connection.close(); }
+      throw error;
+    }
+    if (signal?.aborted || this.reg !== connection) {
+      this.disconnected(connection, paths);
+      throw signal?.reason instanceof Error ? signal.reason : new Error("aborted");
+    }
     this.address = r.address;
     this.node = r.node;
     this.capabilities = Array.isArray(r.capabilities) ? r.capabilities : [];
@@ -401,20 +449,23 @@ export class SocketXmsg implements XmsgClient, XmsgServiceSend {
     previous?.close();
   }
 
-  private async registered(frame: object): Promise<any> {
+  private async registered(frame: object, signal?: AbortSignal): Promise<any> {
     const connection = this.reg;
     const paths = this.currentPaths;
     if (!connection) throw new Error("xmsg: poll before register");
-    try { return await connection.call(frame); }
-    catch (error) { if (paths && isConnectionError(error)) this.disconnected(connection, paths); throw error; }
+    try { return await connection.call(frame, signal); }
+    catch (error) {
+      if (paths && (isConnectionError(error) || signal?.aborted)) this.disconnected(connection, paths);
+      throw error;
+    }
   }
 
   supportsCapability(name: string): boolean {
     return this.reg !== null && this.capabilities.includes(name);
   }
 
-  async poll(waitMs: number): Promise<Inbound | null> {
-    const r = await this.registered({ action: "poll", waitSecs: secs(waitMs) });
+  async poll(waitMs: number, signal?: AbortSignal): Promise<Inbound | null> {
+    const r = await this.registered({ action: "poll", waitSecs: secs(waitMs) }, signal);
     if (r.action === "timeout") return null;
     if (r.action !== "deliver") throw new Error(`xmsg poll: unexpected ${JSON.stringify(r)}`);
     const ret: Inbound = { id: r.messageId, text: r.text };
@@ -528,6 +579,8 @@ export const DEFAULT_BACKOFF_JITTER = 0.25;
 export const DEFAULT_REGISTER_MAX_MS = 30_000;
 export const DEFAULT_REGISTER_ATTEMPT_TIMEOUT_MS = 30_000;
 
+// Structured xmsg error codes (and explicit legacy daemon code strings) that represent
+// terminal authority/registration refusal rather than transient availability.
 const TERMINAL_AUTH_CODES = new Set([
   "denied",
   "permission_denied",
@@ -541,9 +594,7 @@ const TERMINAL_AUTH_CODES = new Set([
 export function isTerminalXmsgError(e: unknown): boolean {
   if (e instanceof XmsgEndpointError) return true;
   if (e instanceof XmsgError) {
-    const code = e.code.toLowerCase();
-    if (TERMINAL_AUTH_CODES.has(code)) return true;
-    return /\b(revoked|released|denied|unauthorized|forbidden)\b/i.test(e.message);
+    return TERMINAL_AUTH_CODES.has(e.code.trim().toLowerCase());
   }
   return false;
 }
@@ -562,39 +613,65 @@ export function computeJitteredWait(
 }
 
 export async function withAttemptDeadline<T>(
-  action: () => Promise<T>,
+  action: (attemptSignal: AbortSignal) => Promise<T>,
   timeoutMs: number | undefined,
   label: string,
   signal?: AbortSignal,
 ): Promise<T> {
   if (signal?.aborted) throw new Error("aborted");
-  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    return await action();
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const attempt = new AbortController();
   let onAbort: (() => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const forwardAbort = () => {
+    const err = signal?.reason instanceof Error ? signal.reason : new Error("aborted");
+    attempt.abort(err);
+  };
+  if (signal) {
+    signal.addEventListener("abort", forwardAbort, { once: true });
+  }
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        if (attempt.signal.aborted) return reject(attempt.signal.reason);
+        onAbort = () => reject(attempt.signal.reason instanceof Error ? attempt.signal.reason : new Error("aborted"));
+        attempt.signal.addEventListener("abort", onAbort, { once: true });
+        action(attempt.signal).then(resolve, reject);
+      });
+    } finally {
+      if (signal) signal.removeEventListener("abort", forwardAbort);
+      if (onAbort) attempt.signal.removeEventListener("abort", onAbort);
+    }
+  }
   try {
-    return await Promise.race([
-      action(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(Object.assign(new Error(`${label} timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" }));
-        }, timeoutMs);
-        if (signal) {
-          onAbort = () => reject(new Error("aborted"));
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-      }),
-    ]);
+    return await new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const settle = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+      onAbort = () => settle(() => reject(attempt.signal.reason instanceof Error ? attempt.signal.reason : new Error("aborted")));
+      attempt.signal.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => {
+        const err = Object.assign(new Error(`${label} timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" });
+        attempt.abort(err);
+        settle(() => reject(err));
+      }, timeoutMs);
+      action(attempt.signal).then(
+        (v) => settle(() => resolve(v)),
+        (e) => settle(() => reject(e)),
+      );
+    });
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    if (signal) signal.removeEventListener("abort", forwardAbort);
+    if (onAbort) attempt.signal.removeEventListener("abort", onAbort);
   }
 }
 
 // Waits with capped exponential backoff and jitter: starts at `startMs`, doubles up to `maxMs`.
 export async function backoff<T>(
-  action: () => Promise<T>,
+  action: (attemptSignal: AbortSignal) => Promise<T>,
   opts: {
     startMs: number;
     maxMs: number;
@@ -611,15 +688,17 @@ export async function backoff<T>(
   const defaultSleep = (ms: number) =>
     new Promise<void>((resolve, reject) => {
       if (opts.signal?.aborted) return reject(new Error("aborted"));
-      const timer = setTimeout(resolve, ms);
-      opts.signal?.addEventListener(
-        "abort",
-        () => {
-          clearTimeout(timer);
-          reject(new Error("aborted"));
-        },
-        { once: true },
-      );
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", onAbort);
+        reject(new Error("aborted"));
+      };
+      timer = setTimeout(() => {
+        opts.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
     });
   const sleep = opts.sleep ?? defaultSleep;
   for (let wait = opts.startMs; ; wait = Math.min(wait * 2, opts.maxMs)) {
@@ -649,7 +728,7 @@ export function isConnectionError(e: unknown): boolean {
 // Registers with xmsg, retrying on connection errors (absent socket, refused, or closed).
 // Backoff `startMs` (default 1 s) doubling to `maxMs` (default 30 s) with jitter.
 export async function awaitRegister(
-  x: { register(): Promise<unknown> },
+  x: { register(signal?: AbortSignal): Promise<unknown> },
   sleep?: (ms: number) => Promise<void>,
   log?: (line: string) => void,
   signal?: AbortSignal,
@@ -668,13 +747,13 @@ export async function awaitRegister(
   const l = log ?? ((line: string) => process.stderr.write(`${line}\n`));
   let initialError = opts?.initialError;
   await backoff(
-    async () => {
+    async (attemptSignal) => {
       if (initialError !== undefined) {
         const error = initialError;
         initialError = undefined;
         throw error;
       }
-      await x.register();
+      await x.register(attemptSignal);
     },
     {
       startMs: opts?.startMs ?? 1_000,

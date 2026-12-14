@@ -413,7 +413,7 @@ interface PendingRequest {
 // `Inbound`, and replies to the thread's latest forward on `post()` and `request()`. When `guardEnable`
 // is false (G11), no `XmsgGuardClient` is constructed.
 export class XmsgIo implements Io {
-  readonly client: XmsgClient & XmsgDestinationSend & { register(): Promise<unknown>; close(): void };
+  readonly client: XmsgClient & XmsgDestinationSend & { register(signal?: AbortSignal): Promise<unknown>; close(): void };
   readonly guard?: XmsgGuardClient;
   readonly intake: Intake;
   readonly post: Post;
@@ -453,7 +453,7 @@ export class XmsgIo implements Io {
 
   constructor(
     opts: XmsgIoOptions = {},
-    client?: XmsgClient & XmsgDestinationSend & { register(): Promise<unknown>; close(): void },
+    client?: XmsgClient & XmsgDestinationSend & { register(signal?: AbortSignal): Promise<unknown>; close(): void },
   ) {
     const service = opts.service ?? "genie";
     const guardEnable = opts.guardEnable ?? (opts.guard !== null);
@@ -669,15 +669,17 @@ export class XmsgIo implements Io {
     }
     await new Promise<void>((resolve) => {
       if (this.closeAbort.signal.aborted) return resolve();
-      const timer = setTimeout(resolve, delay);
-      this.closeAbort.signal.addEventListener(
-        "abort",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true },
-      );
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onAbort = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        this.closeAbort.signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      timer = setTimeout(() => {
+        this.closeAbort.signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, delay);
+      this.closeAbort.signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 
@@ -712,7 +714,7 @@ export class XmsgIo implements Io {
       const pollStartedAt = this.now();
       try {
         msg = await withAttemptDeadline(
-          () => this.client.poll(this.pollWaitMs),
+          (attemptSignal) => this.client.poll(this.pollWaitMs, attemptSignal),
           this.pollAttemptTimeoutMs,
           "xmsg poll",
           this.closeAbort.signal,

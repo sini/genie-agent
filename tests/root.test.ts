@@ -2683,6 +2683,46 @@ test("XmsgIo backs off with jitter on non-connection errors, resets only on traf
       xio.close();
     }
   }
+
+  // 5. Free-text detail containing "released"/"denied" on transient code is retried (never terminal).
+  {
+    const waits: number[] = [];
+    let pollCalls = 0;
+    const xio = new XmsgIo(
+      {
+        service: "genie",
+        pollWaitMs: 1_000,
+        reconnectStartMs: 20,
+        jitter: 0,
+        guardEnable: false,
+        guard: null,
+        wait: async (ms) => { waits.push(ms); },
+        log: () => {},
+      },
+      {
+        register: async () => ({ address: "genie@node", node: "node" }),
+        close: () => {},
+        list: async () => [],
+        send: async () => "m1",
+        reply: async () => {},
+        ack: async () => {},
+        replies: async () => [],
+        poll: async () => {
+          pollCalls++;
+          if (pollCalls === 1) throw new XmsgError("unavailable", "lease released or denied during restart");
+          return { id: "msg_transient_detail", text: fwd("transient_detail", "ok") };
+        },
+      },
+    );
+    await xio.register();
+    try {
+      const b = await xio.intake.next();
+      assert.deepEqual(b, [{ thread: "$t_transient_detail", envelope: fwd("transient_detail", "ok") }]);
+      assert.deepEqual(waits, [20]);
+    } finally {
+      xio.close();
+    }
+  }
 });
 
 test("oracle (GI-11): a guard-out that blocks the first draft and passes the second posts only the second with no WITHHELD; blocking every draft until the turn settles posts WITHHELD once", async () => {
