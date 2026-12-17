@@ -88,7 +88,8 @@ test("startup warns only when a strict route needs an unadvertised capability", 
     for (const [expertRoutes, guard, capabilities, warns] of [
       [undefined, null, undefined, true],
       [["expert"], { target: "svc:guard@fixture" }, undefined, true],
-      [["expert"], { target: "guard@fixture" }, undefined, false],
+      [["expert"], { target: "guard@fixture" }, undefined, true],
+      [[], null, undefined, false],
       [undefined, null, ["strict_service_send"], false],
     ] as const) {
       hello = capabilities === undefined ? {} : { capabilities };

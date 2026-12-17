@@ -47,6 +47,9 @@ async function fixture(options: { budget?: number; quota?: number; large?: boole
       inbox.push({ id: `guard-response-${screens.length}`, inReplyTo: `guard-${screens.length}`, text: JSON.stringify({ verdict: mode === "reject" ? "reject" : "rewrite", reason: "fixture", ...(mode === "reject" ? { class: "directs_model" } : {}), cleaned_text: mode === "reject" ? "" : JSON.stringify(value) }) });
       return `guard-${screens.length}`;
     },
+    sendService: async function (to: string, text: string) {
+      return this.send(to, text);
+    },
   };
   const io = new XmsgIo({ guard: { target: "guard", timeoutMs: 500 }, guardEnable: true, pollWaitMs: 1 }, client);
   await io.register(false);

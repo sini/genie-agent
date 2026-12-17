@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { SocketXmsg } from "../src/dispatcher/xmsg.ts";
+import { SocketXmsg, XmsgError } from "../src/dispatcher/xmsg.ts";
 import { XmsgGuardClient, XmsgIo } from "../src/root/io.ts";
 
 test("broker transport: retains registration limits and sends keyed replies on existing service frame", async () => {
@@ -66,6 +66,9 @@ test("broker transport: bounded queue backpressure times out guard safely and re
       if (sends > 1) inbox.push({ id: `verdict-${sends}`, inReplyTo: id, text: JSON.stringify({ verdict: "allow", reason: "reviewed", cleaned_text: "reviewed" }) });
       return id;
     },
+    sendService: async function (..._args: unknown[]) {
+      return this.send();
+    },
   };
   const io = new XmsgIo({ guard: { target: "guard", timeoutMs: 100 }, guardEnable: true, log: () => { deferred++; } }, client);
   const bridge = new BrokerBridge({ stateRoot: directory, allowlist: [principal], maxBodyBytes: 4096, maxQueued: 1, maxRecords: 10,
@@ -103,11 +106,12 @@ test("broker transport: timed-out send cannot act late and bridge worker continu
   const { BrokerBridge } = await import("../src/broker/bridge.ts");
   const directory = mkdtempSync(`${tmpdir()}/genie-bridge-send-deadline-`);
   let sends = 0; let releaseLate!: (id: string) => void;
-  const guard = new XmsgGuardClient({ send: async () => {
+  const send = async () => {
     if (++sends === 1) return new Promise<string>((resolve) => { releaseLate = resolve; });
     queueMicrotask(() => guard.routeReply("reviewed", JSON.stringify({ verdict: "allow", reason: "reviewed", cleaned_text: "safe" })));
     return "reviewed";
-  } }, { target: "guard", timeoutMs: 50, maxConcurrency: 1 });
+  };
+  const guard = new XmsgGuardClient({ send, sendService: send }, { target: "guard", timeoutMs: 50, maxConcurrency: 1 });
   const results: any[] = []; const acts: string[] = [];
   const principal = { service: "gateway", node: "edge" };
   const bridge = new BrokerBridge({ stateRoot: directory, allowlist: [principal], maxBodyBytes: 4096,
@@ -223,8 +227,11 @@ test("service routes require exact delivery while ordinary session and leaf rout
     assert.equal(await io.xmsg.send(" svc:expert@node ", "draft", "thread#1"), "message");
     assert.deepEqual(frames.at(-1), { action: "send_service", to: "expert@node", text: "draft", idempotency_key: "thread#1" });
 
-    assert.equal(await io.xmsg.send("legacy-label@node", "draft", "thread#2"), "message");
-    assert.deepEqual(frames.at(-1), { action: "send", to: "legacy-label@node", text: "draft", idempotency_key: "thread#2" });
+    assert.equal(await io.xmsg.send("expert@node", "draft", "thread#2"), "message");
+    assert.deepEqual(frames.at(-1), { action: "send_service", to: "expert@node", text: "draft", idempotency_key: "thread#2" });
+
+    assert.equal(await client.send("session-label@node", "draft", "thread#3"), "message");
+    assert.deepEqual(frames.at(-1), { action: "send", to: "session-label@node", text: "draft", idempotency_key: "thread#3" });
 
     assert.equal(await client.sendService("guard", "screen", "guard#1"), "message");
     assert.deepEqual(frames.slice(-2), [
@@ -263,6 +270,44 @@ test("service routes require exact delivery while ordinary session and leaf rout
     const refusal = await guard.check({ source: "web", history: [], content: { text: "screen" } });
     assert.ok("unavailable" in refusal && refusal.unavailable.includes("unsupported action"));
     assert.deepEqual(frames.slice(start).map((frame) => frame.action), ["list", "send_service"]);
+  } finally {
+    io.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("offline service refuses guard and escalation sends with typed not_found without falling back to send", { timeout: 15_000 }, async () => {
+  const directory = mkdtempSync(`${tmpdir()}/genie-offline-svc-`);
+  const frames: any[] = [];
+  const server = createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk.toString();
+      const end = buffer.indexOf("\n");
+      if (end < 0) return;
+      const frame = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      frames.push(frame);
+      // Session-only label exists, but service is offline: send succeeds, send_service refuses not_found.
+      const result = frame.action === "send_service"
+        ? { status: "error", error: "not_found", detail: "service offline" }
+        : { status: "ok", message_id: "misdelivered-to-session", address: frame.to, outcome: "queued" };
+      socket.end(JSON.stringify(result) + "\n");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(`${directory}/agent.sock`, resolve));
+  const client = new SocketXmsg(directory, "genie");
+  const io = new XmsgIo({ guardEnable: false }, client);
+  try {
+    await assert.rejects(
+      io.xmsg.send("expert@node", "escalation", "thread#offline"),
+      (err: unknown) => err instanceof XmsgError && err.code === "not_found",
+    );
+    const guard = new XmsgGuardClient(client, { target: "guard@node" });
+    const guardRes = await guard.check({ source: "web", history: [], content: { text: "screen" } });
+    assert.ok("unavailable" in guardRes && guardRes.unavailable.includes("service offline"));
+    assert.deepEqual(frames.map((frame) => frame.action), ["send_service", "send_service"]);
   } finally {
     io.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));

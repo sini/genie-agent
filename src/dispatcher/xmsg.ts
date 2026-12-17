@@ -256,8 +256,18 @@ export function sendConfiguredDestination(
 ): Promise<string> {
   const ref = to.trim();
   if (!ref.startsWith("svc:")) return x.send(to, text, key);
+  return sendStrictService(x, ref, text, key, deadline);
+}
+
+// Service-only callers (guard, escalation) always require strict service delivery,
+// stripping an optional svc: prefix and refusing if the transport lacks sendService.
+export function sendStrictService(
+  x: XmsgDestinationSend, to: string, text: string, key: string, deadline?: number,
+): Promise<string> {
+  const ref = to.trim();
+  const target = ref.startsWith("svc:") ? ref.slice("svc:".length).trim() : ref;
   if (!x.sendService) return Promise.reject(new XmsgError("unavailable", "transport does not support strict service delivery"));
-  return x.sendService(ref.slice("svc:".length).trim(), text, key, deadline);
+  return x.sendService(target, text, key, deadline);
 }
 
 const secs = (ms: number) => Math.min(60, Math.ceil(ms / 1000));

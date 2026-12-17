@@ -17,8 +17,8 @@ import {
   isConnectionError,
   isTerminalXmsgError,
   SocketXmsg,
+  sendStrictService,
   STRICT_SERVICE_SEND,
-  sendConfiguredDestination,
   withAttemptDeadline,
   type Inbound as RawXmsgInbound,
   type XmsgClient,
@@ -183,7 +183,7 @@ export class XmsgGuardClient implements GuardClient {
       msgId = await Promise.race([
         Promise.resolve().then(() => {
           if (Date.now() >= deadline) throw new Error(`guard check timed out after ${this.timeoutMs}ms (send)`);
-          return sendConfiguredDestination(this.x, this.target, JSON.stringify(e), key, deadline);
+          return sendStrictService(this.x, this.target, JSON.stringify(e), key, deadline);
         }),
         new Promise<never>((_, reject) => {
           sendTimer = setTimeout(() => reject(new Error(`guard check timed out after ${this.timeoutMs}ms (send)`)), remainingMs);
@@ -462,8 +462,7 @@ export class XmsgIo implements Io {
     }
     this.service = service;
     const routes = opts.expertRoutes ?? Object.values(EXPERTS);
-    this.needsStrictServiceSend = routes.some((route) => route.trim().startsWith("svc:"))
-      || (guardEnable && opts.guard?.target?.trim().startsWith("svc:") === true);
+    this.needsStrictServiceSend = routes.length > 0 || guardEnable;
     this.client = client ?? new SocketXmsg(opts, service);
     this.pollWaitMs = opts.pollWaitMs ?? 1_000;
     this.pollAttemptTimeoutMs = opts.pollAttemptTimeoutMs ?? Math.max(this.pollWaitMs * 2, this.pollWaitMs + 5_000);
@@ -496,7 +495,7 @@ export class XmsgIo implements Io {
         if (!threadId && key.includes("#")) {
           threadId = key.slice(0, key.lastIndexOf("#"));
         }
-        const msgId = await sendConfiguredDestination(this.client, to, text, key);
+        const msgId = await sendStrictService(this.client, to, text, key);
         if (threadId) {
           this.escalationThreadByMsgId.set(msgId, threadId);
         }
