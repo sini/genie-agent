@@ -960,6 +960,9 @@ const [xmsgDir] = process.argv.slice(1);
             assert.equal(consumed, true, "early guard verdict must be consumed by routeReply");
             return "msg-early-guard";
           },
+          sendService: async function () {
+            return this.send();
+          },
         },
         { timeoutMs: 80 },
       );

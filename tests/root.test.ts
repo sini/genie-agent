@@ -4138,6 +4138,9 @@ test("oracle O-GE2-FC-queue-timeout: XmsgGuardClient bounds total check(e) wall 
       }
       return id;
     },
+    sendService: async function (to: string, text: string, key: string): Promise<string> {
+      return this.send(to, text, key);
+    },
   };
 
   // (1) Both requests have their own total deadline. Request 2 may expire in the
